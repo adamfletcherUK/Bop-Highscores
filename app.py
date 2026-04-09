@@ -35,7 +35,8 @@ templates = Jinja2Templates(directory="templates")
 security = HTTPBasic()
 
 # Database setup
-SQLALCHEMY_DATABASE_URL = os.getenv("SQLALCHEMY_DATABASE_URL", "sqlite:///./highscores.db")
+SQLALCHEMY_DATABASE_URL = os.getenv("SQLALCHEMY_DATABASE_URL", "sqlite:///./data/highscores.db")
+os.makedirs("data", exist_ok=True)
 engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
@@ -247,19 +248,16 @@ async def logout():
     return response
 
 @app.get("/qr")
-async def get_qr():
-    hostname = os.getenv('HOSTNAME', 'localhost:8080')
-    # Remove any www. prefix if present
-    if hostname.startswith('www.'):
-        hostname = hostname[4:]
-    
+async def get_qr(request: Request):
+    base_url = str(request.base_url).rstrip("/")
+
     qr = qrcode.QRCode(
         version=1,
         error_correction=qrcode.constants.ERROR_CORRECT_L,
         box_size=10,
         border=4,
     )
-    qr.add_data(f"http://{hostname}:8080/add")
+    qr.add_data(f"{base_url}/add")
     qr.make(fit=True)
 
     img = qr.make_image(fill_color="black", back_color="white")
@@ -273,4 +271,4 @@ async def get_qr():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host=HOSTNAME, port=8080)
+    uvicorn.run(app, host="0.0.0.0", port=8080)
