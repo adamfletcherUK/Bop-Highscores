@@ -4,16 +4,19 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, desc, func
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
-from datetime import datetime
-from pydantic import BaseModel, validator
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from datetime import datetime, timezone
+from pydantic import BaseModel, field_validator, Field
 from better_profanity import profanity
 import os
+import re
 import secrets
+import logging
 from dotenv import load_dotenv
 import qrcode
 from io import BytesIO
+
+logger = logging.getLogger(__name__)
 
 # Load environment variables
 load_dotenv()
@@ -39,7 +42,9 @@ SQLALCHEMY_DATABASE_URL = os.getenv("SQLALCHEMY_DATABASE_URL", "sqlite:///./data
 os.makedirs("data", exist_ok=True)
 engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
+# Fix: migrate from deprecated declarative_base() to DeclarativeBase (SQLAlchemy 2.0+)
+class Base(DeclarativeBase):
+    pass
 
 def verify_admin(credentials: HTTPBasicCredentials = Depends(security)):
     correct_username = secrets.compare_digest(
@@ -62,32 +67,35 @@ def verify_admin(credentials: HTTPBasicCredentials = Depends(security)):
 class HighScore(Base):
     __tablename__ = "high_score"
     id = Column(Integer, primary_key=True, index=True)
-    name = Column(String(50))
-    score = Column(Integer)
-    date = Column(DateTime, default=datetime.utcnow)
+    # Fix: add indexes on name and score for query performance
+    name = Column(String(50), index=True)
+    score = Column(Integer, index=True)
+    # Fix: datetime.utcnow is deprecated in Python 3.12+, use timezone-aware UTC
+    date = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 Base.metadata.create_all(bind=engine)
 
 class ScoreCreate(BaseModel):
     name: str
     score: int
-    submission_time: datetime = datetime.utcnow()
+    # Fix: datetime.utcnow() was evaluated once at class definition time, so all scores
+    # got the same timestamp (server start time). Use default_factory for per-instance defaults.
+    # Also fix deprecated utcnow() → timezone-aware UTC.
+    submission_time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
-    @validator('name')
+    # Fix: @validator is deprecated in Pydantic v2, use @field_validator
+    @field_validator('name')
+    @classmethod
     def name_must_be_clean(cls, v):
-        # Check for profanity
         if profanity.contains_profanity(v):
             raise ValueError('Player name contains inappropriate language')
-        
-        # Check length
+
         if len(v) > 20:
             raise ValueError('Player name must be 20 characters or less')
-            
-        # Check for valid characters (letters, numbers, and some special characters)
-        import re
+
         if not re.match(r'^[a-zA-Z0-9_\- ]+$', v):
             raise ValueError('Player name can only contain letters, numbers, spaces, underscores, and hyphens')
-            
+
         return v
 
 def get_db():
@@ -99,45 +107,45 @@ def get_db():
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+    return templates.TemplateResponse(request, "index.html")
 
 @app.get("/player/{name}", response_class=HTMLResponse)
 async def player_scores(request: Request, name: str):
-    return templates.TemplateResponse("player.html", {"request": request, "player_name": name})
+    return templates.TemplateResponse(request, "player.html", {"player_name": name})
 
 @app.get("/api/scores")
 def get_scores():
+    # Fix: use try/finally to prevent DB session leak on query errors
     db = SessionLocal()
-    
-    # Create a subquery to get the highest score for each player
-    subquery = (
-        db.query(
-            HighScore.name,
-            func.max(HighScore.score).label('max_score')
+    try:
+        subquery = (
+            db.query(
+                HighScore.name,
+                func.max(HighScore.score).label('max_score')
+            )
+            .group_by(HighScore.name)
+            .subquery()
         )
-        .group_by(HighScore.name)
-        .subquery()
-    )
-    
-    # Join with the original table to get the full record including date
-    scores = (
-        db.query(HighScore)
-        .join(
-            subquery,
-            (HighScore.name == subquery.c.name) & 
-            (HighScore.score == subquery.c.max_score)
+
+        scores = (
+            db.query(HighScore)
+            .join(
+                subquery,
+                (HighScore.name == subquery.c.name) &
+                (HighScore.score == subquery.c.max_score)
+            )
+            .order_by(desc(HighScore.score))
+            .limit(10)
+            .all()
         )
-        .order_by(desc(HighScore.score))
-        .limit(10)
-        .all()
-    )
-    
-    db.close()
-    return [{
-        'name': score.name,
-        'score': score.score,
-        'date': score.date.strftime('%Y-%m-%d %H:%M:%S')
-    } for score in scores]
+
+        return [{
+            'name': score.name,
+            'score': score.score,
+            'date': score.date.strftime('%Y-%m-%d %H:%M:%S')
+        } for score in scores]
+    finally:
+        db.close()
 
 @app.get("/api/player/{name}/scores")
 def get_player_scores(name: str):
@@ -194,28 +202,30 @@ def get_player_scores(name: str):
 
 @app.post("/api/scores")
 def add_score(score: ScoreCreate):
-    db = SessionLocal()
-    # Double check profanity just in case
     if profanity.contains_profanity(score.name):
         raise HTTPException(
-            status_code=400, 
+            status_code=400,
             detail={"message": "Please choose a nicer username!", "error_type": "profanity"}
         )
-        
-    db_score = HighScore(
-        name=score.name,
-        score=score.score,
-        date=score.submission_time
-    )
-    db.add(db_score)
-    db.commit()
-    db.refresh(db_score)
-    db.close()
-    return {"message": "Score added successfully"}
+
+    # Fix: use try/finally to prevent DB session leak on commit/refresh errors
+    db = SessionLocal()
+    try:
+        db_score = HighScore(
+            name=score.name,
+            score=score.score,
+            date=score.submission_time
+        )
+        db.add(db_score)
+        db.commit()
+        db.refresh(db_score)
+        return {"message": "Score added successfully"}
+    finally:
+        db.close()
 
 @app.get("/add", response_class=HTMLResponse)
 async def add_score_page(request: Request):
-    return templates.TemplateResponse("add.html", {"request": request})
+    return templates.TemplateResponse(request, "add.html")
 
 @app.get("/admin", response_class=HTMLResponse)
 async def admin_page(request: Request, credentials: HTTPBasicCredentials = Depends(verify_admin)):
@@ -223,8 +233,7 @@ async def admin_page(request: Request, credentials: HTTPBasicCredentials = Depen
     players = db.query(HighScore.name).distinct().all()
     players = [player[0] for player in players]
     db.close()
-    return templates.TemplateResponse("admin.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "admin.html", {
         "players": players
     })
 
@@ -236,6 +245,9 @@ async def delete_player(name: str, credentials: HTTPBasicCredentials = Depends(v
         if not deleted:
             raise HTTPException(status_code=404, detail="Player not found")
         db.commit()
+        # Fix: add audit logging for admin deletions
+        logger.info("Admin '%s' deleted player '%s' (%d scores removed)",
+                     credentials.username, name, deleted)
         return {"message": f"Player {name} and all their scores have been deleted"}
     finally:
         db.close()
